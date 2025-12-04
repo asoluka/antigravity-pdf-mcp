@@ -1,50 +1,69 @@
 import { Chunk } from "./types";
 import axios from "axios";
+import { dbOps, initDb } from "./db";
 
-export const store: Chunk[] = [];
+// Initialize DB on module load
+// Initialize DB explicitly in server.ts
+// initDb();
 
-export function addChunks(chunks: Chunk[]) {
-    store.push(...chunks);
+export function addChunks(chunks: Chunk[], documentId: string) {
+    // Add document_id to chunks and generate unique ID
+    const chunksWithDocId = chunks.map((c, i) => ({
+        ...c,
+        id: `${documentId}_${i}`, // Ensure unique ID per chunk across documents
+        document_id: documentId,
+        page_number: c.pageNumber // Map pageNumber to page_number for DB
+    }));
+    dbOps.addChunksBatch(chunksWithDocId);
 }
 
 export function clearStore() {
-    store.length = 0;
+    dbOps.reset();
 }
 
 export function getStoreSize() {
-    return store.length;
+    const chunks = dbOps.getAllChunks();
+    return chunks.length;
 }
 
 function tokenize(text: string): string[] {
     return text.toLowerCase().replace(/[^\w\s]/g, "").split(/\s+/).filter(x => x.length > 0);
 }
 
-export function computeTfIdfVectors(store: Chunk[]) {
-    const docs = store.map(c => tokenize(c.text));
-    const vocabulary = Array.from(new Set(docs.flat())).sort();
-
-    // Compute IDF
-    const idf = vocabulary.map(w => {
-        const docCount = docs.filter(d => d.includes(w)).length;
-        return Math.log(docs.length / (1 + docCount));
+export function computeTfIdfVectors(chunks: Chunk[]) {
+    // 1. Build vocabulary from the provided chunks
+    const docsTokens = chunks.map((c) => {
+        const tokens = tokenize(c.text);
+        return tokens;
     });
 
-    // Compute TF-IDF vectors
-    const vectors: number[][] = docs.map((tokens) => {
-        const tf: Record<string, number> = {};
-        tokens.forEach((t) => (tf[t] = (tf[t] || 0) + 1));
-        const vec = vocabulary.map((w, i) => {
-            const tv = tf[w] || 0;
-            return tv * idf[i];
+    // We need a global vocabulary if we want to be consistent, but for "local" TF-IDF (per ingestion batch or per doc),
+    // we can just use the vocabulary of these chunks.
+    const vocab = new Set<string>();
+    docsTokens.forEach(tokens => tokens.forEach(t => vocab.add(t)));
+    const vocabArr = Array.from(vocab).sort();
+
+    // 2. Compute IDF
+    const idf: Record<string, number> = {};
+    vocabArr.forEach((term) => {
+        let docCount = 0;
+        docsTokens.forEach((tokens) => {
+            if (tokens.includes(term)) docCount++;
         });
-        // normalize
-        const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0)) || 1;
-        return vec.map((v) => v / norm);
+        // Use log(1 + N / (1 + df)) to avoid negative values and division by zero
+        idf[term] = Math.log(1 + chunks.length / (1 + docCount));
     });
 
-    // attach to chunks
-    store.forEach((c, i) => (c.tfidf = vectors[i]));
-    return { vocabulary, vectors };
+    // 3. Compute TF-IDF vectors (Sparse)
+    chunks.forEach((c, i) => {
+        const tokens = docsTokens[i];
+        const vec: Record<string, number> = {};
+        tokens.forEach((t) => {
+            const tf = tokens.filter((x) => x === t).length / tokens.length;
+            vec[t] = tf * (idf[t] || 0);
+        });
+        c.tfidf = vec;
+    });
 }
 
 // cosine similarity
@@ -83,37 +102,80 @@ export async function embedTextsOpenAI(texts: string[], apiKey: string): Promise
     }
 }
 
-export function searchByEmbedding(queryEmbedding: number[], k = 5) {
-    // store must have embedding
-    const scored = store
-        .filter((c) => c.embedding && c.embedding.length === queryEmbedding.length)
+export function searchByEmbedding(queryEmbedding: number[], k = 5, filter?: { documentId?: string }) {
+    const allChunks = dbOps.getAllChunks();
+    const scored = allChunks
+        .filter((c) => {
+            if (filter?.documentId && c.document_id !== filter.documentId) return false;
+            return c.embedding && c.embedding.length === queryEmbedding.length;
+        })
         .map((c) => ({ c, score: cosine(c.embedding!, queryEmbedding) }))
         .sort((a, b) => b.score - a.score)
         .slice(0, k);
     return scored;
 }
 
-export function searchByTfIdf(query: string, k = 5) {
-    // This is a simplified search that re-computes query vector against the store's implicit vocabulary
-    // For a real system, we should persist vocabulary. 
-    // Here we will just do a simple token overlap score if TF-IDF vectors are not fully aligned or just rely on the overlap logic from the original code which was also simplified.
-    // Actually, let's implement a proper TF-IDF search if we have vectors, but we need the vocabulary.
-    // Since we don't store vocabulary globally in this simple implementation, we'll fallback to a simple token overlap/frequency score.
-
+export function searchByTfIdf(query: string, k = 5, filter?: { documentId?: string }) {
+    const allChunks = dbOps.getAllChunks();
     const qTokens = tokenize(query);
     const qSet = new Set(qTokens);
 
-    const scored = store
+    const scored = allChunks
+        .filter((c) => {
+            if (filter?.documentId && c.document_id !== filter.documentId) return false;
+            return true;
+        })
         .map((c) => {
             const ctokens = tokenize(c.text);
             let overlap = 0;
             ctokens.forEach((t) => {
                 if (qSet.has(t)) overlap++;
             });
-            // Jaccard-ish or just overlap count normalized by length
             return { c, score: overlap / (Math.sqrt(ctokens.length) || 1) };
         })
         .sort((a, b) => b.score - a.score)
         .slice(0, k);
     return scored;
+}
+
+export async function hybridSearch(query: string, k = 5, filter?: { documentId?: string }, apiKey?: string) {
+    // 1. Get TF-IDF results (get more than k to have good candidates for fusion)
+    const tfidfResults = searchByTfIdf(query, k * 2, filter);
+
+    // 2. Get Embedding results if apiKey is provided
+    let embeddingResults: { c: Chunk; score: number }[] = [];
+    if (apiKey) {
+        try {
+            const embed = (await embedTextsOpenAI([query], apiKey))[0];
+            embeddingResults = searchByEmbedding(embed, k * 2, filter);
+        } catch (e) {
+            console.error("Hybrid search: Embedding failed, falling back to TF-IDF only", e);
+        }
+    }
+
+    // 3. Reciprocal Rank Fusion (RRF)
+    const rrfK = 60;
+    const scores = new Map<string, number>();
+    const chunkMap = new Map<string, Chunk>();
+
+    // Helper to process results
+    const processResults = (results: { c: Chunk; score: number }[]) => {
+        results.forEach((item, rank) => {
+            const id = item.c.id;
+            chunkMap.set(id, item.c);
+            const rrfScore = 1 / (rrfK + rank + 1);
+            scores.set(id, (scores.get(id) || 0) + rrfScore);
+        });
+    };
+
+    processResults(tfidfResults);
+    processResults(embeddingResults);
+
+    // 4. Sort by RRF score
+    const sorted = Array.from(scores.entries())
+        .map(([id, score]) => ({ c: chunkMap.get(id)!, score }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, k);
+
+    return sorted;
 }

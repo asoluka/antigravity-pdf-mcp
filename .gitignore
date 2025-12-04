@@ -1,1 +1,11 @@
 .env
+node_modules
+
+# Database
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Build artifacts
+dist/
