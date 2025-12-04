@@ -3,7 +3,8 @@ import axios from "axios";
 import { dbOps, initDb } from "./db";
 
 // Initialize DB on module load
-initDb();
+// Initialize DB explicitly in server.ts
+// initDb();
 
 export function addChunks(chunks: Chunk[], documentId: string) {
     // Add document_id to chunks and generate unique ID

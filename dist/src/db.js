@@ -7,10 +7,35 @@ exports.dbOps = void 0;
 exports.initDb = initDb;
 const better_sqlite3_1 = __importDefault(require("better-sqlite3"));
 const path_1 = __importDefault(require("path"));
-const DB_PATH = path_1.default.join(process.cwd(), "antigravity.db");
-const db = new better_sqlite3_1.default(DB_PATH);
-db.pragma("journal_mode = WAL");
+const fs_1 = __importDefault(require("fs"));
+const os_1 = __importDefault(require("os"));
+// Use a path relative to the built script (dist/src/db.js -> ../../antigravity.db)
+// This puts it in the project root.
+const DB_PATH = path_1.default.resolve(__dirname, "../../antigravity.db");
+// Debug logging to help diagnose startup issues
+const DEBUG_LOG = path_1.default.join(os_1.default.tmpdir(), "antigravity_debug.log");
+function log(msg) {
+    try {
+        fs_1.default.appendFileSync(DEBUG_LOG, `[${new Date().toISOString()}] ${msg}\n`);
+    }
+    catch (e) {
+        // ignore
+    }
+}
+let db;
 function initDb() {
+    log(`Initializing DB at ${DB_PATH}`);
+    if (!db) {
+        try {
+            db = new better_sqlite3_1.default(DB_PATH);
+            db.pragma("journal_mode = WAL");
+            log("DB connection established");
+        }
+        catch (e) {
+            log(`Failed to connect to DB: ${e.message}`);
+            throw e;
+        }
+    }
     db.exec(`
         CREATE TABLE IF NOT EXISTS documents (
             id TEXT PRIMARY KEY,
@@ -39,27 +64,43 @@ function initDb() {
         }
     }
 }
+function getDb() {
+    if (!db) {
+        log(`Lazy initializing DB at ${DB_PATH}`);
+        try {
+            db = new better_sqlite3_1.default(DB_PATH);
+            db.pragma("journal_mode = WAL");
+            log("DB connection established (lazy)");
+        }
+        catch (e) {
+            log(`Failed to connect to DB (lazy): ${e.message}`);
+            throw e;
+        }
+    }
+    return db;
+}
 exports.dbOps = {
     addDocument: (doc) => {
-        const stmt = db.prepare("INSERT INTO documents (id, path, filename, added_at) VALUES (?, ?, ?, ?)");
+        const stmt = getDb().prepare("INSERT INTO documents (id, path, filename, added_at) VALUES (?, ?, ?, ?)");
         stmt.run(doc.id, doc.path, doc.filename, new Date().toISOString());
     },
     getDocumentByPath: (path) => {
-        const stmt = db.prepare("SELECT * FROM documents WHERE path = ?");
+        const stmt = getDb().prepare("SELECT * FROM documents WHERE path = ?");
         return stmt.get(path);
     },
     listDocuments: () => {
-        const stmt = db.prepare("SELECT * FROM documents ORDER BY added_at DESC");
+        const stmt = getDb().prepare("SELECT * FROM documents ORDER BY added_at DESC");
         return stmt.all();
     },
     addChunk: (chunk) => {
-        const stmt = db.prepare("INSERT INTO chunks (id, document_id, text, page_number, embedding, tfidf_vector) VALUES (?, ?, ?, ?, ?, ?)");
+        const stmt = getDb().prepare("INSERT INTO chunks (id, document_id, text, page_number, embedding, tfidf_vector) VALUES (?, ?, ?, ?, ?, ?)");
         stmt.run(chunk.id, chunk.document_id, chunk.text, chunk.page_number || null, // Handle optional page_number
         chunk.embedding ? JSON.stringify(chunk.embedding) : null, chunk.tfidf ? JSON.stringify(chunk.tfidf) : null);
     },
     addChunksBatch: (chunks) => {
-        const insert = db.prepare("INSERT INTO chunks (id, document_id, text, page_number, embedding, tfidf_vector) VALUES (?, ?, ?, ?, ?, ?)");
-        const insertMany = db.transaction((chunks) => {
+        const database = getDb();
+        const insert = database.prepare("INSERT INTO chunks (id, document_id, text, page_number, embedding, tfidf_vector) VALUES (?, ?, ?, ?, ?, ?)");
+        const insertMany = database.transaction((chunks) => {
             for (const chunk of chunks)
                 insert.run(chunk.id, chunk.document_id, chunk.text, chunk.page_number || null, // Handle optional page_number
                 chunk.embedding ? JSON.stringify(chunk.embedding) : null, chunk.tfidf ? JSON.stringify(chunk.tfidf) : null);
@@ -67,7 +108,7 @@ exports.dbOps = {
         insertMany(chunks);
     },
     getAllChunks: () => {
-        const stmt = db.prepare("SELECT * FROM chunks");
+        const stmt = getDb().prepare("SELECT * FROM chunks");
         const rows = stmt.all();
         return rows.map(row => ({
             id: row.id,
@@ -79,6 +120,6 @@ exports.dbOps = {
         }));
     },
     reset: () => {
-        db.exec("DELETE FROM chunks; DELETE FROM documents;");
+        getDb().exec("DELETE FROM chunks; DELETE FROM documents;");
     }
 };

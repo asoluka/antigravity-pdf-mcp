@@ -1,13 +1,38 @@
 import Database from "better-sqlite3";
 import path from "path";
 import fs from "fs";
+import os from "os";
 
-const DB_PATH = path.join(process.cwd(), "antigravity.db");
+// Use a path relative to the built script (dist/src/db.js -> ../../antigravity.db)
+// This puts it in the project root.
+const DB_PATH = path.resolve(__dirname, "../../antigravity.db");
 
-const db = new Database(DB_PATH);
-db.pragma("journal_mode = WAL");
+// Debug logging to help diagnose startup issues
+const DEBUG_LOG = path.join(os.tmpdir(), "antigravity_debug.log");
+
+function log(msg: string) {
+    try {
+        fs.appendFileSync(DEBUG_LOG, `[${new Date().toISOString()}] ${msg}\n`);
+    } catch (e) {
+        // ignore
+    }
+}
+
+let db: Database.Database;
 
 export function initDb() {
+    log(`Initializing DB at ${DB_PATH}`);
+    if (!db) {
+        try {
+            db = new Database(DB_PATH);
+            db.pragma("journal_mode = WAL");
+            log("DB connection established");
+        } catch (e: any) {
+            log(`Failed to connect to DB: ${e.message}`);
+            throw e;
+        }
+    }
+
     db.exec(`
         CREATE TABLE IF NOT EXISTS documents (
             id TEXT PRIMARY KEY,
@@ -37,26 +62,41 @@ export function initDb() {
     }
 }
 
+function getDb() {
+    if (!db) {
+        log(`Lazy initializing DB at ${DB_PATH}`);
+        try {
+            db = new Database(DB_PATH);
+            db.pragma("journal_mode = WAL");
+            log("DB connection established (lazy)");
+        } catch (e: any) {
+            log(`Failed to connect to DB (lazy): ${e.message}`);
+            throw e;
+        }
+    }
+    return db;
+}
+
 export const dbOps = {
     addDocument: (doc: { id: string; path: string; filename: string }) => {
-        const stmt = db.prepare(
+        const stmt = getDb().prepare(
             "INSERT INTO documents (id, path, filename, added_at) VALUES (?, ?, ?, ?)"
         );
         stmt.run(doc.id, doc.path, doc.filename, new Date().toISOString());
     },
 
     getDocumentByPath: (path: string) => {
-        const stmt = db.prepare("SELECT * FROM documents WHERE path = ?");
+        const stmt = getDb().prepare("SELECT * FROM documents WHERE path = ?");
         return stmt.get(path) as { id: string; path: string; filename: string; added_at: string } | undefined;
     },
 
     listDocuments: () => {
-        const stmt = db.prepare("SELECT * FROM documents ORDER BY added_at DESC");
+        const stmt = getDb().prepare("SELECT * FROM documents ORDER BY added_at DESC");
         return stmt.all() as { id: string; path: string; filename: string; added_at: string }[];
     },
 
     addChunk: (chunk: { id: string; document_id: string; text: string; page_number?: number; embedding?: number[]; tfidf?: any }) => {
-        const stmt = db.prepare(
+        const stmt = getDb().prepare(
             "INSERT INTO chunks (id, document_id, text, page_number, embedding, tfidf_vector) VALUES (?, ?, ?, ?, ?, ?)"
         );
         stmt.run(
@@ -70,10 +110,11 @@ export const dbOps = {
     },
 
     addChunksBatch: (chunks: { id: string; document_id: string; text: string; page_number?: number; embedding?: number[]; tfidf?: any }[]) => {
-        const insert = db.prepare(
+        const database = getDb();
+        const insert = database.prepare(
             "INSERT INTO chunks (id, document_id, text, page_number, embedding, tfidf_vector) VALUES (?, ?, ?, ?, ?, ?)"
         );
-        const insertMany = db.transaction((chunks) => {
+        const insertMany = database.transaction((chunks) => {
             for (const chunk of chunks) insert.run(
                 chunk.id,
                 chunk.document_id,
@@ -87,7 +128,7 @@ export const dbOps = {
     },
 
     getAllChunks: () => {
-        const stmt = db.prepare("SELECT * FROM chunks");
+        const stmt = getDb().prepare("SELECT * FROM chunks");
         const rows = stmt.all() as any[];
         return rows.map(row => ({
             id: row.id,
@@ -100,6 +141,6 @@ export const dbOps = {
     },
 
     reset: () => {
-        db.exec("DELETE FROM chunks; DELETE FROM documents;");
+        getDb().exec("DELETE FROM chunks; DELETE FROM documents;");
     }
 };

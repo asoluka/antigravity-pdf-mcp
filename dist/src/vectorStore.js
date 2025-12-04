@@ -14,7 +14,8 @@ exports.hybridSearch = hybridSearch;
 const axios_1 = __importDefault(require("axios"));
 const db_1 = require("./db");
 // Initialize DB on module load
-(0, db_1.initDb)();
+// Initialize DB explicitly in server.ts
+// initDb();
 function addChunks(chunks, documentId) {
     // Add document_id to chunks and generate unique ID
     const chunksWithDocId = chunks.map((c, i) => ({

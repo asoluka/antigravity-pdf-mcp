@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 "use strict";
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
@@ -197,6 +198,16 @@ server.tool("query_knowledge_base", "Query the ingested knowledge base for relev
     }
 });
 async function main() {
+    try {
+        // Initialize Database
+        (0, db_1.initDb)();
+        console.error("Database initialized successfully.");
+    }
+    catch (error) {
+        console.error("Failed to initialize database:", error);
+        console.error("Current working directory:", process.cwd());
+        process.exit(1);
+    }
     const transport = new stdio_js_1.StdioServerTransport();
     await server.connect(transport);
     console.error("Antigravity PDF MCP Server running on Stdio");

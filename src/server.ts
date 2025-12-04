@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -13,7 +14,7 @@ import {
     searchByTfIdf,
     hybridSearch
 } from "./vectorStore";
-import { dbOps } from "./db";
+import { dbOps, initDb } from "./db";
 import path from "path";
 import crypto from "crypto";
 
@@ -243,6 +244,16 @@ server.tool(
 );
 
 async function main() {
+    try {
+        // Initialize Database
+        initDb();
+        console.error("Database initialized successfully.");
+    } catch (error: any) {
+        console.error("Failed to initialize database:", error);
+        console.error("Current working directory:", process.cwd());
+        process.exit(1);
+    }
+
     const transport = new StdioServerTransport();
     await server.connect(transport);
     console.error("Antigravity PDF MCP Server running on Stdio");
